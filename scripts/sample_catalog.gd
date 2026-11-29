@@ -25,7 +25,29 @@ static func _part(name: String, kind: String, desc: String, shape: String, size:
 		"size_mm": {"x": size.x, "y": size.y, "z": size.z},
 		"position_mm": {"x": pos.x, "y": pos.y, "z": pos.z},
 		"color_hex": color, "metallic": metallic, "roughness": roughness, "opacity": opacity,
+		"profile": [], "corner_radius_mm": 0.0, "cutouts": [],
 	}
+
+
+## Turns a part into a lathe or extrusion with the given [x, y] profile points.
+static func _profiled(d: Dictionary, shape: String, points: Array) -> Dictionary:
+	d["shape"] = shape
+	d["profile"] = points.map(func(pt): return {"x": pt[0], "y": pt[1]})
+	return d
+
+
+static func _cut(d: Dictionary, shape: String, axis: String, size: Vector3, pos: Vector3) -> Dictionary:
+	d["cutouts"].append({"shape": shape, "axis": axis,
+		"size_mm": {"x": size.x, "y": size.y, "z": size.z}, "position_mm": {"x": pos.x, "y": pos.y, "z": pos.z}})
+	return d
+
+
+static func _hexagon(r: float) -> Array:
+	var pts := []
+	for i in 6:
+		var a := TAU * i / 6.0
+		pts.append([r * cos(a), r * sin(a)])
+	return pts
 
 
 static func _mat(name: String, kind: String, desc: String, fraction: float, color: String,
@@ -44,21 +66,27 @@ static func _build() -> void:
 	_data["ink pen"] = _entry(
 		"A disposable capped ballpoint pen. A clear barrel holds a replaceable ink refill whose brass tip carries a tiny tungsten-carbide ball that rolls ink onto paper.",
 		[
-			_part("Barrel", "part", "Clear hexagonal body that holds the refill and is gripped while writing. A small side hole equalises air pressure as ink is used.",
-				"tube", Vector3(118, 8, 8), Vector3(-1, 0, 0), "x", "#dbe7f0", 0.0, 0.1, 0.35),
-			_part("Ink refill", "assembly", "Replaceable cartridge: ink reservoir tube, ink column, follower plug and writing tip.",
-				"cylinder", Vector3(125, 3.2, 3.2), Vector3(-7.5, 0, 0), "x", "#f2f2f2", 0.0, 0.3, 0.9),
-			_part("End plug", "part", "Push-fit plug that seals the back of the barrel and holds the refill in place.",
-				"cylinder", Vector3(8, 6.5, 6.5), Vector3(61, 0, 0), "x", "#1f4fbf", 0.0, 0.4),
-			_part("Cap", "part", "Protective cap with an integrated pocket clip. Shown removed; its vent hole is a safety feature against choking.",
-				"cylinder", Vector3(52, 10, 10), Vector3(-30, 0, 18), "x", "#1f4fbf", 0.0, 0.35, 0.92),
+			_cut(_cut(_profiled(_part("Barrel", "part", "Clear hexagonal body that holds the refill and is gripped while writing. A small side hole equalises air pressure as ink is used.",
+				"extrusion", Vector3(118, 8, 6.93), Vector3(-1, 0, 0), "x", "#dbe7f0", 0.0, 0.1, 0.35), "extrusion", _hexagon(4.0)),
+				"cylinder", "x", Vector3(120, 3.6, 3.6), Vector3.ZERO),
+				"cylinder", "y", Vector3(1, 3, 1), Vector3(10, 2.5, 0)),
+			_profiled(_part("Ink refill", "assembly", "Replaceable cartridge: ink reservoir tube, ink column, follower plug and writing tip.",
+				"lathe", Vector3(125, 3.2, 3.2), Vector3(-7.5, 0, 0), "x", "#f2f2f2", 0.0, 0.3, 0.9), "lathe",
+				[[0, -62.5], [0.25, -62.5], [0.6, -61.8], [1.3, -51], [1.5, -48.5], [1.6, -48.5], [1.6, 62.5], [0, 62.5]]),
+			_profiled(_part("End plug", "part", "Push-fit plug that seals the back of the barrel and holds the refill in place.",
+				"lathe", Vector3(8, 6.5, 6.5), Vector3(61, 0, 0), "x", "#1f4fbf", 0.0, 0.4), "lathe",
+				[[0, -4], [1.7, -4], [1.8, -3], [3.0, -3], [3.25, -2.6], [3.25, 2.8], [2.6, 4], [0, 4]]),
+			_profiled(_part("Cap", "part", "Protective cap with an integrated pocket clip. Shown removed; its vent hole is a safety feature against choking.",
+				"lathe", Vector3(52, 10, 10), Vector3(-30, 0, 18), "x", "#1f4fbf", 0.0, 0.35, 0.92), "lathe",
+				[[0, -26], [2.5, -26], [3.8, -25.4], [4.6, -23.5], [4.8, -20], [4.8, 24], [5.0, 25], [5.0, 26], [4.2, 26], [4.2, -23], [0, -23]]),
 		])
 
 	_data["ink pen > ink refill"] = _entry(
 		"The refill is the working heart of the pen: a narrow tube of viscous oil-based ink capped by a precision tip.",
 		[
-			_part("Writing tip", "assembly", "Brass socket holding the rolling ball. Capillary channels inside feed ink to the ball.",
-				"cone", Vector3(14, 3, 3), Vector3(-55.5, 0, 0), "-x", "#c8a548", 0.9, 0.25),
+			_profiled(_part("Writing tip", "assembly", "Brass socket holding the rolling ball. Capillary channels inside feed ink to the ball.",
+				"lathe", Vector3(14, 3, 3), Vector3(-55.5, 0, 0), "-x", "#c8a548", 0.9, 0.25), "lathe",
+				[[0, -7], [1.5, -7], [1.5, -3], [1.3, 0], [0.6, 6.4], [0.45, 7], [0, 7]]),
 			_part("Ink reservoir tube", "part", "Thin extruded plastic tube that stores the ink.",
 				"tube", Vector3(111, 3.2, 3.2), Vector3(7, 0, 0), "x", "#eef3f6", 0.0, 0.2, 0.4),
 			_part("Ink column", "part", "Thick, oil-based paste ink. Its high viscosity stops it leaking but lets the ball drag it out.",
@@ -72,8 +100,9 @@ static func _build() -> void:
 		[
 			_part("Ball", "part", "1.0 mm sphere that rolls in the socket, picking up ink on its back side and depositing it on paper.",
 				"sphere", Vector3(1, 1, 1), Vector3(-6.8, 0, 0), "y", "#a7adb3", 1.0, 0.1),
-			_part("Socket", "part", "Precision-machined brass housing. Its rim is crimped around the ball to retain it while letting it spin freely.",
-				"cone", Vector3(13.5, 3, 3), Vector3(0.25, 0, 0), "-x", "#c8a548", 0.9, 0.25),
+			_profiled(_part("Socket", "part", "Precision-machined brass housing. Its rim is crimped around the ball to retain it while letting it spin freely.",
+				"lathe", Vector3(13.5, 3, 3), Vector3(0.25, 0, 0), "-x", "#c8a548", 0.9, 0.25), "lathe",
+				[[0, -6.75], [1.5, -6.75], [1.5, -2.5], [1.25, 0.5], [0.62, 6.45], [0.52, 6.75], [0.4, 6.75], [0.3, 6.6], [0, 6.5]]),
 		])
 
 	var polypropylene := _mat("Polypropylene", "material", "Tough, cheap, chemically resistant thermoplastic, ideal for injection-moulded parts.", 98, "#1f4fbf")

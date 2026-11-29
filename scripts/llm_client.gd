@@ -24,9 +24,15 @@ If the searched object is itself a homogeneous material or substance (e.g. "wate
 Geometry (assembly and part children only):
 - Units are millimetres. The origin is the centre of the item being decomposed; +Y is up. Long objects lie along the X axis.
 - size_mm is the child's bounding box along X, Y and Z in its placed orientation; position_mm is the centre of that box in the assembled item. Children may nest inside each other as in reality (e.g. a refill inside a barrel); the app offers an exploded view.
-- shape is the closest primitive. For cylinder, tube, capsule and cone, axis is the long axis, and a cone's tip points toward the axis direction (e.g. "-x"). For torus, axis is the ring's normal. Boxes and spheres ignore axis.
+- shape describes the part's form. Prefer the detailed shapes whenever they look closer to the real part:
+  - lathe: anything turned or rotationally symmetric (pen barrels, caps, nozzles, bottles, bolts, knobs, bulbs). profile is the closed outline of half the cross-section as points (x = radius, y = position along axis, mm), traced from the axis out, along the outside and back to the axis; for hollow parts go up the outside wall and back down the inside wall. Include chamfers, tapers, steps and grooves. axis is the symmetry axis; +y in the profile points toward the axis direction.
+  - extrusion: flat-profiled parts (clips, brackets, gears, keys, plates, hexagonal barrels, phone bodies). profile is the closed outline (no self-intersections) in the plane of the two axes other than axis, in X, Y, Z order (axis "z": x->X, y->Y; axis "y": x->X, y->Z; axis "x": x->Y, y->Z); it is extruded through the full size along axis.
+  - rounded_box: boxy parts with rounded edges (casings, keycaps, batteries); set corner_radius_mm.
+  - box, sphere, cylinder, tube, capsule, cone, torus: simple primitives when nothing better fits. For cylinder, tube, capsule and cone, axis is the long axis, and a cone's tip points toward the axis direction (e.g. "-x"). For torus, axis is the ring's normal. Boxes and spheres ignore axis.
+  Profiles use 4-24 points and are scaled to fit size_mm, so keep their proportions realistic. Use an empty profile for other shapes, and 0 for corner_radius_mm unless the shape is rounded_box.
+- cutouts: up to 4 holes, bores or slots subtracted from a part (e.g. the bore through a barrel, a vent hole, a screw hole). Each is a box or cylinder with its own axis, size_mm and position_mm relative to the part's centre, in the same orientation as the placed part. Use an empty list when there are none.
 - Use realistic dimensions, colours (hex like "#aabbcc"), metallic (0-1), roughness (0-1) and opacity (1 = opaque; lower for clear plastic or glass).
-For material and substance children, set size_mm and position_mm to zero; the app lays them out.
+For material and substance children, set size_mm and position_mm to zero, profile and cutouts to empty lists; the app lays them out.
 
 formula: element symbols with counts, parentheses allowed (e.g. "C8H8", "Ca(OH)2", "CuSO4·5H2O"); no charges and no "n". Use an empty string for anything that is not a substance.
 summary: one to three sentences describing the item being decomposed. size_mm at the top level is that item's overall bounding box (zeros if not meaningful).
@@ -63,7 +69,7 @@ func decompose(node: ExplorerNode) -> Dictionary:
 	var headers := PackedStringArray([
 		"content-type: application/json",
 		"x-api-key: " + key,
-		"anthropic-version: 2023-06-01",
+		"anthropic-version: 2026-10-21",
 	])
 	# Haiku has no server-side refusal fallback.
 	if not settings.model.begins_with("claude-haiku"):
@@ -73,9 +79,12 @@ func decompose(node: ExplorerNode) -> Dictionary:
 	var http := HTTPRequest.new()
 	http.timeout = 300.0
 	add_child(http)
+	_log("request provider=anthropic model=%s effort=%s fallbacks=%s" % [settings.model, settings.effort, body.has("fallbacks")])
+	var started := Time.get_ticks_msec()
 	var err := http.request(API_URL, headers, HTTPClient.METHOD_POST, JSON.stringify(body))
 	if err != OK:
 		http.queue_free()
+		_log("failed to start request (error %d)" % err)
 		return {"ok": false, "error": "Could not start request (error %d)." % err}
 	var res: Array = await http.request_completed
 	http.queue_free()
@@ -83,18 +92,28 @@ func decompose(node: ExplorerNode) -> Dictionary:
 	var result: int = res[0]
 	var code: int = res[1]
 	var text: String = (res[3] as PackedByteArray).get_string_from_utf8()
+	var elapsed := (Time.get_ticks_msec() - started) / 1000.0
 	if result != HTTPRequest.RESULT_SUCCESS:
+		_log("network error (%d) after %.1fs" % [result, elapsed])
 		return {"ok": false, "error": "Network error (%d)." % result}
 	var json = JSON.parse_string(text)
 	if not json is Dictionary:
+		_log("unreadable response HTTP %d after %.1fs" % [code, elapsed])
 		return {"ok": false, "error": "Unreadable response (HTTP %d)." % code}
+	var usage: Dictionary = json.get("usage", {}) if json.get("usage") is Dictionary else {}
+	_log("response HTTP %d in %.1fs model=%s stop_reason=%s input_tokens=%s output_tokens=%s%s" % [
+		code, elapsed, json.get("model", "-"), json.get("stop_reason", "-"),
+		usage.get("input_tokens", "-"), usage.get("output_tokens", "-"),
+		(" error=%s" % json.get("error", {}).get("type", "?")) if code != 200 else ""])
 	if code != 200:
 		var msg: String = json.get("error", {}).get("message", text.left(200))
 		return {"ok": false, "error": "API error %d: %s" % [code, msg]}
 
 	match str(json.get("stop_reason", "")):
 		"refusal":
-			return {"ok": false, "error": "The model declined to decompose this item."}
+			var details = json.get("stop_details")
+			var category := str(details.get("category", "")) if details is Dictionary and details.get("category") != null else ""
+			return {"ok": false, "error": "The model declined to decompose this item%s." % (" (%s)" % category if category != "" else "")}
 		"max_tokens":
 			return {"ok": false, "error": "Response was cut off (max_tokens)."}
 
@@ -134,6 +153,24 @@ static func _schema() -> Dictionary:
 		"required": ["x", "y", "z"],
 		"additionalProperties": false,
 	}
+	var point := {
+		"type": "object",
+		"properties": {"x": {"type": "number"}, "y": {"type": "number"}},
+		"required": ["x", "y"],
+		"additionalProperties": false,
+	}
+	var axis_enum := {"type": "string", "enum": ["x", "y", "z", "-x", "-y", "-z"]}
+	var cutout := {
+		"type": "object",
+		"properties": {
+			"shape": {"type": "string", "enum": ["box", "cylinder"]},
+			"axis": axis_enum,
+			"size_mm": vec,
+			"position_mm": vec,
+		},
+		"required": ["shape", "axis", "size_mm", "position_mm"],
+		"additionalProperties": false,
+	}
 	var child := {
 		"type": "object",
 		"properties": {
@@ -143,8 +180,11 @@ static func _schema() -> Dictionary:
 			"formula": {"type": "string"},
 			"quantity": {"type": "integer"},
 			"fraction_percent": {"type": "number"},
-			"shape": {"type": "string", "enum": ["box", "sphere", "cylinder", "tube", "capsule", "cone", "torus"]},
-			"axis": {"type": "string", "enum": ["x", "y", "z", "-x", "-y", "-z"]},
+			"shape": {"type": "string", "enum": ["lathe", "extrusion", "rounded_box", "box", "sphere", "cylinder", "tube", "capsule", "cone", "torus"]},
+			"axis": axis_enum,
+			"profile": {"type": "array", "items": point},
+			"corner_radius_mm": {"type": "number"},
+			"cutouts": {"type": "array", "items": cutout},
 			"size_mm": vec,
 			"position_mm": vec,
 			"color_hex": {"type": "string"},
@@ -165,3 +205,8 @@ static func _schema() -> Dictionary:
 		"required": ["summary", "size_mm", "children"],
 		"additionalProperties": false,
 	}
+
+
+## Writes to stdout and the Godot log. Never include prompt text or the API key.
+func _log(message: String) -> void:
+	print("[%s] [LLM] %s" % [Time.get_datetime_string_from_system(), message])

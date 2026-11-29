@@ -3,7 +3,7 @@ extends RefCounted
 
 const PATH := "user://settings.cfg"
 const MODELS := ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-1"]
-const EFFORTS := ["low", "medium", "high"]
+const EFFORTS := ["low", "medium", "high", "xhigh", "max"]
 
 var api_key := ""
 var model := "claude-opus-5-5"
@@ -12,6 +12,7 @@ var use_cache := true
 var ui_scale := 0.0  # 0 = automatic
 var show_labels := true
 var animate := true
+var background := "dark"  # dark | light
 var recent: Array = []
 
 
@@ -26,6 +27,7 @@ func load_settings() -> void:
 	ui_scale = cfg.get_value("ui", "scale", ui_scale)
 	show_labels = cfg.get_value("ui", "show_labels", show_labels)
 	animate = cfg.get_value("ui", "animate", animate)
+	background = cfg.get_value("ui", "background", background)
 	recent = cfg.get_value("ui", "recent", recent)
 
 
@@ -38,6 +40,7 @@ func save_settings() -> void:
 	cfg.set_value("ui", "scale", ui_scale)
 	cfg.set_value("ui", "show_labels", show_labels)
 	cfg.set_value("ui", "animate", animate)
+	cfg.set_value("ui", "background", background)
 	cfg.set_value("ui", "recent", recent)
 	cfg.save(PATH)
 

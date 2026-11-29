@@ -5,6 +5,7 @@ extends RefCounted
 const HOVER_COLOR := Color(0.35, 0.6, 1.0)
 
 static var label_scale := 1.0
+static var light_background := false
 
 
 ## Pickable body for a node. `s` converts node units to world units.
@@ -21,66 +22,80 @@ static func build_body(node: ExplorerNode, s: float) -> StaticBody3D:
 		if absf(dir[i]) < 0.5:
 			across = maxf(across, size[i])
 	var rot := axis_basis(node.axis)
+	var visual: Node3D = mi
 
-	match node.shape:
-		"box":
-			var m := BoxMesh.new()
-			m.size = size
-			mi.mesh = m
-			var sh := BoxShape3D.new()
-			sh.size = size
-			col.shape = sh
-			rot = Basis.IDENTITY
-		"cylinder", "cone", "tube":
-			var r := across * 0.5
-			if node.shape == "tube":
-				mi.mesh = tube_mesh(r, r * 0.78, along)
-				mat.cull_mode = BaseMaterial3D.CULL_DISABLED
-			else:
-				var m := CylinderMesh.new()
-				m.bottom_radius = r
-				m.top_radius = 0.0 if node.shape == "cone" else r
-				m.height = along
-				m.radial_segments = 40
+	if Shapes.handles(node):
+		var mesh := Shapes.build(node, s)
+		mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+		col.shape = mesh.create_trimesh_shape()
+		rot = Basis.IDENTITY
+		if node.cutouts.is_empty():
+			mi.mesh = mesh
+		else:
+			visual = Shapes.build_cut(node, s, mat)
+			mi.free()
+			mi = null
+	else:
+		match node.shape:
+			"box":
+				var m := BoxMesh.new()
+				m.size = size
 				mi.mesh = m
-			var sh := CylinderShape3D.new()
-			sh.radius = r
-			sh.height = along
-			col.shape = sh
-		"capsule":
-			var m := CapsuleMesh.new()
-			m.radius = across * 0.5
-			m.height = maxf(along, across)
-			mi.mesh = m
-			var sh := CapsuleShape3D.new()
-			sh.radius = m.radius
-			sh.height = m.height
-			col.shape = sh
-		"torus":
-			var outer := maxf(size.x, maxf(size.y, size.z)) * 0.5
-			var m := TorusMesh.new()
-			m.outer_radius = outer
-			m.inner_radius = outer * 0.65
-			mi.mesh = m
-			var sh := CylinderShape3D.new()
-			sh.radius = outer
-			sh.height = outer * 0.35
-			col.shape = sh
-		_:
-			var r := maxf(size.x, maxf(size.y, size.z)) * 0.5
-			var m := SphereMesh.new()
-			m.radius = r
-			m.height = r * 2.0
-			mi.mesh = m
-			var sh := SphereShape3D.new()
-			sh.radius = maxf(r, 0.12) if node.kind == "electron" else r
-			col.shape = sh
-			rot = Basis.IDENTITY
+				var sh := BoxShape3D.new()
+				sh.size = size
+				col.shape = sh
+				rot = Basis.IDENTITY
+			"cylinder", "cone", "tube":
+				var r := across * 0.5
+				if node.shape == "tube":
+					mi.mesh = tube_mesh(r, r * 0.78, along)
+					mat.cull_mode = BaseMaterial3D.CULL_DISABLED
+				else:
+					var m := CylinderMesh.new()
+					m.bottom_radius = r
+					m.top_radius = 0.0 if node.shape == "cone" else r
+					m.height = along
+					m.radial_segments = 40
+					mi.mesh = m
+				var sh := CylinderShape3D.new()
+				sh.radius = r
+				sh.height = along
+				col.shape = sh
+			"capsule":
+				var m := CapsuleMesh.new()
+				m.radius = across * 0.5
+				m.height = maxf(along, across)
+				mi.mesh = m
+				var sh := CapsuleShape3D.new()
+				sh.radius = m.radius
+				sh.height = m.height
+				col.shape = sh
+			"torus":
+				var outer := maxf(size.x, maxf(size.y, size.z)) * 0.5
+				var m := TorusMesh.new()
+				m.outer_radius = outer
+				m.inner_radius = outer * 0.65
+				mi.mesh = m
+				var sh := CylinderShape3D.new()
+				sh.radius = outer
+				sh.height = outer * 0.35
+				col.shape = sh
+			_:
+				var r := maxf(size.x, maxf(size.y, size.z)) * 0.5
+				var m := SphereMesh.new()
+				m.radius = r
+				m.height = r * 2.0
+				mi.mesh = m
+				var sh := SphereShape3D.new()
+				sh.radius = maxf(r, 0.12) if node.kind == "electron" else r
+				col.shape = sh
+				rot = Basis.IDENTITY
 
-	mi.material_override = mat
-	mi.basis = rot
+	if visual is MeshInstance3D:
+		mi.material_override = mat
+	visual.basis = rot
 	col.basis = rot
-	body.add_child(mi)
+	body.add_child(visual)
 	body.add_child(col)
 	body.set_meta("node", node)
 	body.set_meta("mat", mat)
@@ -89,7 +104,7 @@ static func build_body(node: ExplorerNode, s: float) -> StaticBody3D:
 
 static func make_material(node: ExplorerNode) -> StandardMaterial3D:
 	var mat := StandardMaterial3D.new()
-	mat.albedo_color = node.color
+	mat.albedo_color = _display_color(node)
 	mat.metallic = node.metallic
 	mat.roughness = node.roughness
 	if node.opacity < 0.99:
@@ -97,9 +112,16 @@ static func make_material(node: ExplorerNode) -> StandardMaterial3D:
 		mat.albedo_color.a = node.opacity
 	if node.emissive:
 		mat.emission_enabled = true
-		mat.emission = node.color
+		mat.emission = mat.albedo_color
 		mat.emission_energy_multiplier = 1.2
 	return mat
+
+
+## Pale glowing particles vanish against a light background, so deepen them there.
+static func _display_color(node: ExplorerNode) -> Color:
+	if light_background and node.kind == "electron":
+		return Color(0.05, 0.3, 0.85)
+	return node.color
 
 
 static func highlight(body: StaticBody3D, level: int) -> void:
@@ -107,7 +129,7 @@ static func highlight(body: StaticBody3D, level: int) -> void:
 	var node: ExplorerNode = body.get_meta("node")
 	if level == 0:
 		mat.emission_enabled = node.emissive
-		mat.emission = node.color
+		mat.emission = _display_color(node)
 		mat.emission_energy_multiplier = 1.2
 	else:
 		mat.emission_enabled = true
@@ -219,7 +241,7 @@ static func make_ring(radius: float, thickness: float, basis: Basis) -> MeshInst
 	m.ring_segments = 8
 	mi.mesh = m
 	var mat := StandardMaterial3D.new()
-	mat.albedo_color = Color(0.3, 0.7, 1.0, 0.35)
+	mat.albedo_color = Color(0.1, 0.3, 0.7, 0.5) if light_background else Color(0.3, 0.7, 1.0, 0.35)
 	mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	mi.material_override = mat

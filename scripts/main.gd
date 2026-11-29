@@ -9,8 +9,8 @@ const UI_SCALES := [0.0, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5]
 const BASE_FONT_SIZE := 16
 
 enum MenuId {
-	NEW_SEARCH, SETTINGS, CLEAR_CACHE, QUIT,
-	RESET_CAMERA, SHOW_LABELS, EXPLODED, ANIMATE, FULLSCREEN,
+	NEW_SEARCH, CLEAR_RECENT, SETTINGS, QUIT,
+	RESET_CAMERA, SHOW_LABELS, EXPLODED, ANIMATE, FULLSCREEN, BG_DARK, BG_LIGHT,
 	BREAK_DOWN, UP, TOP,
 	CONTROLS, ABOUT,
 	SCALE_BASE = 100, RECENT_BASE = 200,
@@ -34,7 +34,6 @@ var level_center := Vector3.ZERO
 var level_scale := 1.0
 var explode := 0.0
 var busy := false
-var _busy_text := ""
 var _time := 0.0
 var _mouse_pos := Vector2.ZERO
 var _mouse_in_view := false
@@ -61,11 +60,18 @@ var child_list: ItemList
 var status_label: Label
 var level_label: Label
 var welcome: Label
+var progress_overlay: CenterContainer
+var progress_label: Label
+var background_menu: PopupMenu
+var env: Environment
+var sky_mat: ProceduralSkyMaterial
 var settings_dialog: AcceptDialog
 var key_edit: LineEdit
 var model_option: OptionButton
 var effort_option: OptionButton
 var cache_check: CheckBox
+var cache_info: Label
+var clear_cache_button: Button
 var message_dialog: AcceptDialog
 
 
@@ -82,6 +88,7 @@ func _ready() -> void:
 	_setup_world()
 	camera.smooth = settings.animate
 	_build_ui()
+	_apply_background()
 	_apply_ui_scale()
 	_update_ui()
 
@@ -94,18 +101,13 @@ func _setup_world() -> void:
 	viewport.render_target_update_mode = SubViewport.UPDATE_ALWAYS
 	add_child(viewport)
 
-	var sky_mat := ProceduralSkyMaterial.new()
-	sky_mat.sky_top_color = Color(0.04, 0.06, 0.11)
-	sky_mat.sky_horizon_color = Color(0.13, 0.16, 0.23)
-	sky_mat.ground_bottom_color = Color(0.02, 0.02, 0.03)
-	sky_mat.ground_horizon_color = Color(0.13, 0.16, 0.23)
+	sky_mat = ProceduralSkyMaterial.new()
 	var sky := Sky.new()
 	sky.sky_material = sky_mat
-	var env := Environment.new()
+	env = Environment.new()
 	env.background_mode = Environment.BG_SKY
 	env.sky = sky
 	env.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
-	env.ambient_light_energy = 1.4
 	env.tonemap_mode = Environment.TONE_MAPPER_ACES
 	env.glow_enabled = true
 	env.glow_intensity = 0.6
@@ -129,6 +131,25 @@ func _setup_world() -> void:
 	camera.make_current()
 	level_root = Node3D.new()
 	viewport.add_child(level_root)
+
+
+func _apply_background() -> void:
+	var light := settings.background == "light"
+	Visuals.light_background = light
+	if light:
+		sky_mat.sky_top_color = Color(0.56, 0.6, 0.67)
+		sky_mat.sky_horizon_color = Color(0.74, 0.76, 0.8)
+		sky_mat.ground_bottom_color = Color(0.6, 0.62, 0.66)
+		sky_mat.ground_horizon_color = Color(0.74, 0.76, 0.8)
+	else:
+		sky_mat.sky_top_color = Color(0.04, 0.06, 0.11)
+		sky_mat.sky_horizon_color = Color(0.13, 0.16, 0.23)
+		sky_mat.ground_bottom_color = Color(0.02, 0.02, 0.03)
+		sky_mat.ground_horizon_color = Color(0.13, 0.16, 0.23)
+	# A bright sky would flood the scene with ambient light, so tone it down in light mode.
+	env.ambient_light_energy = 0.45 if light else 1.4
+	env.glow_intensity = 0.25 if light else 0.6
+	welcome.add_theme_color_override("font_color", Color(0.18, 0.22, 0.3) if light else Color(0.78, 0.82, 0.9))
 
 
 # --- UI layout ----------------------------------------------------------------
@@ -189,7 +210,6 @@ func _build_menu_bar() -> Control:
 	file.add_submenu_node_item("Open Recent", recent_menu)
 	file.add_separator()
 	file.add_item("Settings…", MenuId.SETTINGS, KEY_MASK_CTRL | KEY_COMMA)
-	file.add_item("Clear Response Cache", MenuId.CLEAR_CACHE)
 	file.add_separator()
 	file.add_item("Quit", MenuId.QUIT, KEY_MASK_CTRL | KEY_Q)
 	file.id_pressed.connect(_on_menu)
@@ -202,6 +222,11 @@ func _build_menu_bar() -> Control:
 	view_menu.add_check_item("Exploded View", MenuId.EXPLODED, KEY_MASK_CTRL | KEY_E)
 	view_menu.add_check_item("Animation", MenuId.ANIMATE, KEY_MASK_CTRL | KEY_M)
 	view_menu.add_separator()
+	background_menu = PopupMenu.new()
+	background_menu.add_radio_check_item("Dark", MenuId.BG_DARK)
+	background_menu.add_radio_check_item("Light", MenuId.BG_LIGHT)
+	background_menu.id_pressed.connect(_on_menu)
+	view_menu.add_submenu_node_item("Background", background_menu)
 	scale_menu = PopupMenu.new()
 	for i in UI_SCALES.size():
 		var s: float = UI_SCALES[i]
@@ -281,15 +306,39 @@ func _build_view() -> Control:
 	holder.add_child(view_rect)
 
 	welcome = Label.new()
-	welcome.text = "Search for any object to start exploring.\nBreak it into parts, materials, molecules, atoms, nuclei… all the way down to quarks.\n\nNo API key yet? Try the offline demo: \"ink pen\""
 	welcome.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	welcome.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 	welcome.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	welcome.add_theme_font_size_override("font_size", 22)
-	welcome.add_theme_color_override("font_color", Color(0.78, 0.82, 0.9))
 	welcome.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	welcome.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	holder.add_child(welcome)
+
+	progress_overlay = CenterContainer.new()
+	progress_overlay.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	progress_overlay.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	progress_overlay.visible = false
+	var panel := PanelContainer.new()
+	var style := StyleBoxFlat.new()
+	style.bg_color = Color(0.1, 0.12, 0.16, 0.9)
+	style.set_corner_radius_all(8)
+	style.set_content_margin_all(20)
+	panel.add_theme_stylebox_override("panel", style)
+	progress_overlay.add_child(panel)
+	var vb := VBoxContainer.new()
+	vb.add_theme_constant_override("separation", 12)
+	panel.add_child(vb)
+	progress_label = Label.new()
+	progress_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	progress_label.add_theme_font_size_override("font_size", 20)
+	progress_label.add_theme_color_override("font_color", Color(0.85, 0.88, 0.94))
+	vb.add_child(progress_label)
+	var bar := ProgressBar.new()
+	bar.indeterminate = true
+	bar.show_percentage = false
+	bar.custom_minimum_size = Vector2(320, 8)
+	vb.add_child(bar)
+	holder.add_child(progress_overlay)
 	return holder
 
 
@@ -395,10 +444,23 @@ func _build_dialogs() -> void:
 		model_option.add_item(m)
 	effort_option = OptionButton.new()
 	for e in Settings.EFFORTS:
-		effort_option.add_item(e.capitalize())
+		effort_option.add_item("Extra high" if e == "xhigh" else e.capitalize())
 	cache_check = CheckBox.new()
 	cache_check.text = "Cache responses on disk"
-	for row in [["Anthropic API key", key_edit], ["Model", model_option], ["Effort", effort_option], ["", cache_check]]:
+	var cache_row := HBoxContainer.new()
+	cache_row.add_theme_constant_override("separation", 10)
+	cache_row.add_child(cache_check)
+	var spacer := Control.new()
+	spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	cache_row.add_child(spacer)
+	cache_info = Label.new()
+	cache_info.modulate = Color(1, 1, 1, 0.7)
+	cache_row.add_child(cache_info)
+	clear_cache_button = Button.new()
+	clear_cache_button.text = "Clear Cache"
+	clear_cache_button.pressed.connect(_clear_cache)
+	cache_row.add_child(clear_cache_button)
+	for row in [["Anthropic API key", key_edit], ["Model", model_option], ["Effort", effort_option], ["", cache_row]]:
 		var l := Label.new()
 		l.text = row[0]
 		grid.add_child(l)
@@ -462,16 +524,21 @@ func _on_menu(id: int) -> void:
 		return
 	match id:
 		MenuId.NEW_SEARCH:
-			search_box.grab_focus()
-			search_box.select_all()
+			_new_search()
+		MenuId.BG_DARK, MenuId.BG_LIGHT:
+			settings.background = "light" if id == MenuId.BG_LIGHT else "dark"
+			settings.save_settings()
+			_apply_background()
+			if focus:
+				_build_level()
+				_refresh_highlight()
+			_update_menus()
+		MenuId.CLEAR_RECENT:
+			settings.recent.clear()
+			settings.save_settings()
+			_update_menus()
 		MenuId.SETTINGS:
 			_open_settings()
-		MenuId.CLEAR_CACHE:
-			var n := 0
-			for f in DirAccess.get_files_at(LLMClient.CACHE_DIR):
-				DirAccess.remove_absolute(LLMClient.CACHE_DIR.path_join(f))
-				n += 1
-			_set_status("Cleared %d cached responses." % n)
 		MenuId.QUIT:
 			get_tree().quit()
 		MenuId.RESET_CAMERA:
@@ -510,6 +577,8 @@ func _update_menus() -> void:
 	view_menu.set_item_checked(view_menu.get_item_index(MenuId.SHOW_LABELS), settings.show_labels)
 	view_menu.set_item_checked(view_menu.get_item_index(MenuId.EXPLODED), explode > 0.0)
 	view_menu.set_item_checked(view_menu.get_item_index(MenuId.ANIMATE), settings.animate)
+	background_menu.set_item_checked(background_menu.get_item_index(MenuId.BG_DARK), settings.background != "light")
+	background_menu.set_item_checked(background_menu.get_item_index(MenuId.BG_LIGHT), settings.background == "light")
 	view_menu.set_item_disabled(view_menu.get_item_index(MenuId.EXPLODED), not explode_box.visible)
 	var can_up := focus != null and focus.get_parent_node() != null
 	nav_menu.set_item_disabled(nav_menu.get_item_index(MenuId.UP), not can_up)
@@ -521,6 +590,9 @@ func _update_menus() -> void:
 	if settings.recent.is_empty():
 		recent_menu.add_item("(none)")
 		recent_menu.set_item_disabled(0, true)
+	recent_menu.add_separator()
+	recent_menu.add_item("Clear Recent", MenuId.CLEAR_RECENT)
+	recent_menu.set_item_disabled(recent_menu.get_item_index(MenuId.CLEAR_RECENT), settings.recent.is_empty())
 
 
 func _open_settings() -> void:
@@ -528,7 +600,30 @@ func _open_settings() -> void:
 	model_option.select(maxi(0, Settings.MODELS.find(settings.model)))
 	effort_option.select(maxi(0, Settings.EFFORTS.find(settings.effort)))
 	cache_check.button_pressed = settings.use_cache
+	_update_cache_info()
 	settings_dialog.popup_centered()
+
+
+func _cache_files() -> PackedStringArray:
+	if not DirAccess.dir_exists_absolute(LLMClient.CACHE_DIR):
+		return PackedStringArray()
+	return DirAccess.get_files_at(LLMClient.CACHE_DIR)
+
+
+func _update_cache_info() -> void:
+	var n := _cache_files().size()
+	cache_info.text = "%d cached" % n
+	clear_cache_button.disabled = n == 0
+
+
+## Takes effect immediately, independent of Save/Cancel.
+func _clear_cache() -> void:
+	var n := 0
+	for f in _cache_files():
+		if DirAccess.remove_absolute(LLMClient.CACHE_DIR.path_join(f)) == OK:
+			n += 1
+	_update_cache_info()
+	_set_status("Cleared %d cached responses." % n)
 
 
 func _save_settings() -> void:
@@ -538,9 +633,33 @@ func _save_settings() -> void:
 	settings.use_cache = cache_check.button_pressed
 	settings.save_settings()
 	_set_status("Settings saved.")
+	_update_ui()
 
 
 # --- Navigation ---------------------------------------------------------------
+
+## Clears the current object and returns to the empty start view, ready to type.
+func _new_search() -> void:
+	search_box.grab_focus()
+	search_box.select_all()
+	if busy:
+		return
+	root_node = null
+	focus = null
+	selected = null
+	hovered = null
+	for c in level_root.get_children():
+		c.queue_free()
+	bodies.clear()
+	labels.clear()
+	links.clear()
+	explode = 0.0
+	explode_slider.set_value_no_signal(0.0)
+	search_box.clear()
+	camera.home()
+	_set_status("")
+	_update_ui()
+
 
 func _search(text: String) -> void:
 	text = text.strip_edges()
@@ -568,8 +687,9 @@ func _enter(node: ExplorerNode, from_body: StaticBody3D) -> bool:
 	if from_body and settings.animate:
 		await camera.zoom_into(from_body.global_position)
 	if not node.expanded:
-		_busy_text = "Breaking down %s" % node.name
+		_show_progress("Breaking down %s…" % node.name)
 		var err: String = await decomposer.expand(node)
+		_show_progress("")
 		if err != "":
 			busy = false
 			_set_status("⚠ " + err)
@@ -783,8 +903,6 @@ func _process(delta: float) -> void:
 			b.position = base + wobble * n.data.jitter * level_scale
 	for l in links:
 		Visuals.orient_link(l[0], l[1].position, l[2].position)
-	if busy and _busy_text != "":
-		status_label.text = "⏳ " + _busy_text + ".".repeat(int(Time.get_ticks_msec() / 333.0) % 4)
 
 
 func _refresh_highlight() -> void:
@@ -801,8 +919,16 @@ func _refresh_highlight() -> void:
 			(b.get_meta("label") as Label3D).visible = settings.show_labels and (lvl > 0 or not crowded)
 
 
+## Shows a progress overlay over the 3D view; an empty text hides it.
+func _show_progress(text: String) -> void:
+	progress_label.text = text
+	progress_overlay.visible = text != ""
+	welcome.visible = focus == null and text == ""
+	if text != "":
+		status_label.text = ""
+
+
 func _set_status(text: String) -> void:
-	_busy_text = ""
 	if text == "":
 		text = "Ready" if focus == null else "Click a component to select it, double-click to break it down"
 	status_label.text = text
@@ -811,12 +937,16 @@ func _set_status(text: String) -> void:
 # --- Info panel ---------------------------------------------------------------
 
 func _update_ui() -> void:
-	welcome.visible = focus == null
+	welcome.visible = focus == null and not progress_overlay.visible
+	welcome.text = "Search for any object to start exploring.\nBreak it into parts, materials, molecules, atoms, nuclei… all the way down to quarks."
+	if settings.effective_api_key() == "":
+		welcome.text += "\n\nNo API key yet? Try the offline demo: \"ink pen\""
 	for c in breadcrumb.get_children():
 		c.queue_free()
 	up_tool.disabled = focus == null or focus.get_parent_node() == null
 	top_tool.disabled = up_tool.disabled
 	if focus == null:
+		get_window().title = "Object Explorer"
 		info_title.text = "Nothing loaded"
 		info_kind.text = ""
 		info_scale.text = ""

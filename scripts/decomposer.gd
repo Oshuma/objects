@@ -75,6 +75,18 @@ func _apply_llm(node: ExplorerNode, data: Dictionary) -> void:
 				child.size = Vector3.ONE * 10.0
 			child.size = child.size.max(Vector3.ONE * child.size[child.size.max_axis_index()] * 0.02)
 			child.position = _vec(c.get("position_mm", {}))
+			for pt in c.get("profile", []):
+				if pt is Dictionary:
+					child.profile.append(Vector2(float(pt.get("x", 0.0)), float(pt.get("y", 0.0))))
+			child.corner_radius = maxf(0.0, float(c.get("corner_radius_mm", 0.0)))
+			for cut in c.get("cutouts", []).slice(0, 4):
+				if cut is Dictionary:
+					child.cutouts.append({
+						"shape": "cylinder" if cut.get("shape") == "cylinder" else "box",
+						"axis": str(cut.get("axis", "y")),
+						"size": _vec(cut.get("size_mm", {})).abs(),
+						"position": _vec(cut.get("position_mm", {})),
+					})
 			spatial.append(child)
 		else:
 			child.shape = "box" if child.kind == "material" else "sphere"
