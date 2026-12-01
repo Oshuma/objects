@@ -27,9 +27,11 @@ var shape := "sphere"
 var size := Vector3.ONE
 var position := Vector3.ZERO
 var axis := "y"
-var profile := PackedVector2Array()  # lathe (radius, height) or extrusion outline, mm
-var corner_radius := 0.0
-var cutouts: Array = []  # [{shape, axis, size, position}], mm relative to the part centre
+var rotation_deg := Vector3.ZERO  # applied about X, then Y, then Z
+var geometry := {}  # extra solid fields from Shapes.parse_solid (profile, path, radii...)
+var features: Array = []  # [{op, solid, pattern}] added to or cut from the body, part frame
+var geo_script := ""  # geometry script (built-in language or CadQuery), part frame, mm
+var cad_tris := PackedVector3Array()  # triangles from the CAD service, mm
 var color := Color(0.7, 0.72, 0.78)
 var metallic := 0.0
 var roughness := 0.5
@@ -40,6 +42,18 @@ var data := {}
 var children: Array[ExplorerNode] = []
 var expanded := false
 var _parent: WeakRef
+
+
+## The node's body as a Shapes solid, centred on the origin in its own frame.
+func solid() -> Dictionary:
+	var d := Shapes.parse_solid({})
+	d.merge(geometry, true)
+	d["shape"] = shape
+	d["axis"] = axis
+	d["size"] = size
+	d["position"] = Vector3.ZERO
+	d["rotation"] = Vector3.ZERO
+	return d
 
 
 func get_parent_node() -> ExplorerNode:

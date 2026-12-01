@@ -10,7 +10,7 @@ const BASE_FONT_SIZE := 16
 
 enum MenuId {
 	NEW_SEARCH, CLEAR_RECENT, SETTINGS, QUIT,
-	RESET_CAMERA, SHOW_LABELS, EXPLODED, ANIMATE, FULLSCREEN, BG_DARK, BG_LIGHT,
+	RESET_CAMERA, SHOW_LABELS, EXPLODED, ANIMATE, HQ_LIGHTING, FULLSCREEN, BG_DARK, BG_LIGHT,
 	BREAK_DOWN, UP, TOP,
 	CONTROLS, ABOUT,
 	SCALE_BASE = 100, RECENT_BASE = 200,
@@ -53,11 +53,14 @@ var info_title: Label
 var info_kind: Label
 var info_scale: Label
 var info_desc: RichTextLabel
+var info_toggle: Button
+var info_text: RichTextLabel
 var dive_button: Button
 var explode_slider: HSlider
 var explode_box: HBoxContainer
 var child_list: ItemList
 var status_label: Label
+var background_label: Label
 var level_label: Label
 var welcome: Label
 var progress_overlay: CenterContainer
@@ -69,10 +72,18 @@ var settings_dialog: AcceptDialog
 var key_edit: LineEdit
 var model_option: OptionButton
 var effort_option: OptionButton
+var material_model_option: OptionButton
+var material_effort_option: OptionButton
+var geometry_option: OptionButton
+var cad_url_edit: LineEdit
+var review_check: CheckBox
+var prefetch_check: CheckBox
 var cache_check: CheckBox
 var cache_info: Label
 var clear_cache_button: Button
 var message_dialog: AcceptDialog
+var key_dialog: ConfirmationDialog
+var key_prompt_edit: LineEdit
 
 
 func _ready() -> void:
@@ -82,15 +93,28 @@ func _ready() -> void:
 	llm = LLMClient.new()
 	llm.settings = settings
 	add_child(llm)
+	var cad := CadClient.new()
+	cad.settings = settings
+	add_child(cad)
+	var snapshot := Snapshot.new()
+	add_child(snapshot)
 	decomposer = Decomposer.new()
 	decomposer.llm = llm
+	decomposer.cad = cad
+	decomposer.snapshot = snapshot
+	decomposer.progress.connect(_show_progress)
+	decomposer.refined.connect(_on_refined)
+	decomposer.background_changed.connect(func(t): background_label.text = t)
 	add_child(decomposer)
 	_setup_world()
 	camera.smooth = settings.animate
 	_build_ui()
 	_apply_background()
+	_apply_lighting()
 	_apply_ui_scale()
 	_update_ui()
+	if settings.effective_api_key() == "":
+		_prompt_for_key.call_deferred()
 
 
 func _setup_world() -> void:
@@ -119,6 +143,8 @@ func _setup_world() -> void:
 	key.rotation = Vector3(deg_to_rad(-50), deg_to_rad(35), 0)
 	key.light_energy = 1.3
 	key.shadow_enabled = true
+	# Levels fit in a few world units; the default 100 m range makes shadows blocky and streaky.
+	key.directional_shadow_max_distance = 20.0
 	viewport.add_child(key)
 	var fill := DirectionalLight3D.new()
 	fill.rotation = Vector3(deg_to_rad(-20), deg_to_rad(-140), 0)
@@ -150,6 +176,17 @@ func _apply_background() -> void:
 	env.ambient_light_energy = 0.45 if light else 1.4
 	env.glow_intensity = 0.25 if light else 0.6
 	welcome.add_theme_color_override("font_color", Color(0.18, 0.22, 0.3) if light else Color(0.78, 0.82, 0.9))
+
+
+## Ambient occlusion and screen-space reflections, so parts sit together and metals reflect.
+func _apply_lighting() -> void:
+	env.ssao_enabled = settings.hq_lighting
+	env.ssao_radius = 0.6
+	env.ssao_intensity = 1.6
+	env.ssr_enabled = settings.hq_lighting
+	env.ssr_max_steps = 48
+	sky_mat.sun_angle_max = 30.0
+	sky_mat.sky_curve = 0.12
 
 
 # --- UI layout ----------------------------------------------------------------
@@ -221,6 +258,7 @@ func _build_menu_bar() -> Control:
 	view_menu.add_check_item("Show Labels", MenuId.SHOW_LABELS, KEY_MASK_CTRL | KEY_B)
 	view_menu.add_check_item("Exploded View", MenuId.EXPLODED, KEY_MASK_CTRL | KEY_E)
 	view_menu.add_check_item("Animation", MenuId.ANIMATE, KEY_MASK_CTRL | KEY_M)
+	view_menu.add_check_item("High-Quality Lighting", MenuId.HQ_LIGHTING)
 	view_menu.add_separator()
 	background_menu = PopupMenu.new()
 	background_menu.add_radio_check_item("Dark", MenuId.BG_DARK)
@@ -375,6 +413,23 @@ func _build_side_panel() -> Control:
 	info_desc.selection_enabled = true
 	info_desc.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	vb.add_child(info_desc)
+	info_toggle = Button.new()
+	info_toggle.flat = true
+	info_toggle.alignment = HORIZONTAL_ALIGNMENT_LEFT
+	info_toggle.pressed.connect(func():
+		settings.show_info = not settings.show_info
+		settings.save_settings()
+		var shown := selected if selected else focus
+		if shown:
+			shown.data.erase("info_error")
+		_update_ui())
+	vb.add_child(info_toggle)
+	info_text = RichTextLabel.new()
+	info_text.fit_content = true
+	info_text.scroll_active = false
+	info_text.selection_enabled = true
+	info_text.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	vb.add_child(info_text)
 	dive_button = Button.new()
 	dive_button.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	dive_button.pressed.connect(func(): _on_menu(MenuId.BREAK_DOWN))
@@ -418,6 +473,9 @@ func _build_status_bar() -> Control:
 	status_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	status_label.clip_text = true
 	bar.add_child(status_label)
+	background_label = Label.new()
+	background_label.add_theme_color_override("font_color", Color(0.55, 0.75, 1.0))
+	bar.add_child(background_label)
 	level_label = Label.new()
 	level_label.add_theme_color_override("font_color", Color(0.65, 0.68, 0.75))
 	bar.add_child(level_label)
@@ -442,9 +500,21 @@ func _build_dialogs() -> void:
 	model_option = OptionButton.new()
 	for m in Settings.MODELS:
 		model_option.add_item(m)
-	effort_option = OptionButton.new()
-	for e in Settings.EFFORTS:
-		effort_option.add_item("Extra high" if e == "xhigh" else e.capitalize())
+	effort_option = _effort_picker()
+	material_model_option = OptionButton.new()
+	for m in Settings.MODELS:
+		material_model_option.add_item(m)
+	material_effort_option = _effort_picker()
+	geometry_option = OptionButton.new()
+	for label in Settings.GEOMETRY_MODE_LABELS:
+		geometry_option.add_item(label)
+	cad_url_edit = LineEdit.new()
+	cad_url_edit.placeholder_text = "http://127.0.0.1:8765"
+	geometry_option.item_selected.connect(func(i): cad_url_edit.editable = Settings.GEOMETRY_MODES[i] == "cad")
+	review_check = CheckBox.new()
+	review_check.text = "Review each new layout with rendered snapshots"
+	prefetch_check = CheckBox.new()
+	prefetch_check.text = "Preload sub-assemblies in the background (uses more tokens)"
 	cache_check = CheckBox.new()
 	cache_check.text = "Cache responses on disk"
 	var cache_row := HBoxContainer.new()
@@ -460,7 +530,14 @@ func _build_dialogs() -> void:
 	clear_cache_button.text = "Clear Cache"
 	clear_cache_button.pressed.connect(_clear_cache)
 	cache_row.add_child(clear_cache_button)
-	for row in [["Anthropic API key", key_edit], ["Model", model_option], ["Effort", effort_option], ["", cache_row]]:
+	var rows := [
+		["Anthropic API key", key_edit],
+		["Objects & parts model", model_option], ["Objects & parts effort", effort_option],
+		["Materials model", material_model_option], ["Materials effort", material_effort_option],
+		["Geometry engine", geometry_option], ["CAD service URL", cad_url_edit],
+		["", review_check], ["", prefetch_check], ["", cache_row],
+	]
+	for row in rows:
 		var l := Label.new()
 		l.text = row[0]
 		grid.add_child(l)
@@ -470,6 +547,50 @@ func _build_dialogs() -> void:
 
 	message_dialog = AcceptDialog.new()
 	ui_root.add_child(message_dialog)
+
+	key_dialog = ConfirmationDialog.new()
+	key_dialog.title = "Anthropic API Key"
+	key_dialog.ok_button_text = "Save"
+	key_dialog.cancel_button_text = "Not Now"
+	var kb := VBoxContainer.new()
+	key_dialog.add_child(kb)
+	var kl := Label.new()
+	kl.text = "Object Explorer uses Claude to break objects down. Enter an Anthropic API key to get started.\nYou can change it later in File ▸ Settings, or skip this and try the offline demo: \"ink pen\"."
+	kl.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	# A wrapping label needs a fixed width, or the dialog sizes itself to the unwrapped height.
+	kl.custom_minimum_size = Vector2(480, 0)
+	kb.add_child(kl)
+	key_prompt_edit = LineEdit.new()
+	key_prompt_edit.secret = true
+	key_prompt_edit.placeholder_text = "sk-ant-…"
+	kb.add_child(key_prompt_edit)
+	key_dialog.register_text_enter(key_prompt_edit)
+	key_dialog.confirmed.connect(_save_prompted_key)
+	ui_root.add_child(key_dialog)
+
+
+func _prompt_for_key() -> void:
+	key_prompt_edit.text = ""
+	key_dialog.reset_size()
+	key_dialog.popup_centered()
+	key_prompt_edit.grab_focus()
+
+
+func _save_prompted_key() -> void:
+	var key := key_prompt_edit.text.strip_edges()
+	if key == "":
+		return
+	settings.api_key = key
+	settings.save_settings()
+	_set_status("API key saved.")
+	_update_ui()
+
+
+func _effort_picker() -> OptionButton:
+	var o := OptionButton.new()
+	for e in Settings.EFFORTS:
+		o.add_item("Extra high" if e == "xhigh" else e.capitalize())
+	return o
 
 
 func _show_message(title: String, text: String) -> void:
@@ -551,6 +672,11 @@ func _on_menu(id: int) -> void:
 		MenuId.EXPLODED:
 			if explode_box.visible:
 				explode_slider.value = 0.0 if explode > 0.0 else 0.8
+		MenuId.HQ_LIGHTING:
+			settings.hq_lighting = not settings.hq_lighting
+			settings.save_settings()
+			_apply_lighting()
+			_update_menus()
 		MenuId.ANIMATE:
 			settings.animate = not settings.animate
 			settings.save_settings()
@@ -577,6 +703,7 @@ func _update_menus() -> void:
 	view_menu.set_item_checked(view_menu.get_item_index(MenuId.SHOW_LABELS), settings.show_labels)
 	view_menu.set_item_checked(view_menu.get_item_index(MenuId.EXPLODED), explode > 0.0)
 	view_menu.set_item_checked(view_menu.get_item_index(MenuId.ANIMATE), settings.animate)
+	view_menu.set_item_checked(view_menu.get_item_index(MenuId.HQ_LIGHTING), settings.hq_lighting)
 	background_menu.set_item_checked(background_menu.get_item_index(MenuId.BG_DARK), settings.background != "light")
 	background_menu.set_item_checked(background_menu.get_item_index(MenuId.BG_LIGHT), settings.background == "light")
 	view_menu.set_item_disabled(view_menu.get_item_index(MenuId.EXPLODED), not explode_box.visible)
@@ -599,15 +726,26 @@ func _open_settings() -> void:
 	key_edit.text = settings.api_key
 	model_option.select(maxi(0, Settings.MODELS.find(settings.model)))
 	effort_option.select(maxi(0, Settings.EFFORTS.find(settings.effort)))
+	material_model_option.select(maxi(0, Settings.MODELS.find(settings.material_model)))
+	material_effort_option.select(maxi(0, Settings.EFFORTS.find(settings.material_effort)))
+	geometry_option.select(maxi(0, Settings.GEOMETRY_MODES.find(settings.geometry_mode)))
+	cad_url_edit.text = settings.cad_url
+	cad_url_edit.editable = settings.geometry_mode == "cad"
+	review_check.button_pressed = settings.review_layout
+	prefetch_check.button_pressed = settings.prefetch
 	cache_check.button_pressed = settings.use_cache
 	_update_cache_info()
 	settings_dialog.popup_centered()
 
 
+## Cached responses and CAD meshes, as paths.
 func _cache_files() -> PackedStringArray:
-	if not DirAccess.dir_exists_absolute(LLMClient.CACHE_DIR):
-		return PackedStringArray()
-	return DirAccess.get_files_at(LLMClient.CACHE_DIR)
+	var out := PackedStringArray()
+	for dir in [LLMClient.CACHE_DIR, CadClient.CACHE_DIR]:
+		if DirAccess.dir_exists_absolute(dir):
+			for f in DirAccess.get_files_at(dir):
+				out.append(dir.path_join(f))
+	return out
 
 
 func _update_cache_info() -> void:
@@ -620,16 +758,22 @@ func _update_cache_info() -> void:
 func _clear_cache() -> void:
 	var n := 0
 	for f in _cache_files():
-		if DirAccess.remove_absolute(LLMClient.CACHE_DIR.path_join(f)) == OK:
+		if DirAccess.remove_absolute(f) == OK:
 			n += 1
 	_update_cache_info()
-	_set_status("Cleared %d cached responses." % n)
+	_set_status("Cleared %d cached files." % n)
 
 
 func _save_settings() -> void:
 	settings.api_key = key_edit.text.strip_edges()
 	settings.model = Settings.MODELS[model_option.selected]
 	settings.effort = Settings.EFFORTS[effort_option.selected]
+	settings.material_model = Settings.MODELS[material_model_option.selected]
+	settings.material_effort = Settings.EFFORTS[material_effort_option.selected]
+	settings.geometry_mode = Settings.GEOMETRY_MODES[geometry_option.selected]
+	settings.cad_url = cad_url_edit.text.strip_edges() if cad_url_edit.text.strip_edges() != "" else "http://127.0.0.1:8765"
+	settings.review_layout = review_check.button_pressed
+	settings.prefetch = prefetch_check.button_pressed
 	settings.use_cache = cache_check.button_pressed
 	settings.save_settings()
 	_set_status("Settings saved.")
@@ -666,6 +810,7 @@ func _search(text: String) -> void:
 	if text == "" or busy:
 		return
 	search_box.release_focus()
+	decomposer.cancel_background()
 	var node := ExplorerNode.new()
 	node.name = text
 	node.kind = "object"
@@ -951,6 +1096,9 @@ func _update_ui() -> void:
 		info_kind.text = ""
 		info_scale.text = ""
 		info_desc.text = "Search for an object in the toolbar, or use File ▸ Open Recent."
+		info_desc.visible = true
+		info_toggle.visible = false
+		info_text.visible = false
 		dive_button.text = "Break Down"
 		dive_button.disabled = true
 		child_list.clear()
@@ -979,12 +1127,16 @@ func _update_ui() -> void:
 	info_title.text = shown.display_label() if shown.label == "" else "%s (%s)" % [shown.name, shown.label]
 	info_kind.text = shown.kind_label() + ("" if shown == focus else "  ·  in %s" % focus.name)
 	info_scale.text = _scale_text(shown)
-	var desc := shown.description
-	if shown.formula != "":
-		desc = "[b]Formula:[/b] %s\n%s" % [shown.formula, desc]
+	var facts := PackedStringArray()
 	if shown.fraction > 0.0:
-		desc = "[b]Share:[/b] ≈ %s%% by mass\n%s" % [str(snappedf(shown.fraction, 0.1)), desc]
-	info_desc.text = desc
+		facts.append("[b]Share:[/b] ≈ %s%% by mass" % str(snappedf(shown.fraction, 0.1)))
+	if shown.formula != "":
+		facts.append("[b]Formula:[/b] " + shown.formula)
+	if shown.data.has("note"):
+		facts.append(str(shown.data.note))
+	info_desc.text = "\n".join(facts)
+	info_desc.visible = not facts.is_empty()
+	_update_info_section(shown)
 	dive_button.disabled = selected == null or selected.is_leaf()
 	if selected == null:
 		dive_button.text = "Select a component to break down"
@@ -1004,6 +1156,56 @@ func _update_ui() -> void:
 	explode_box.visible = focus.kind in SPATIAL_KINDS and focus.children.any(func(c): return c.kind in ["assembly", "part"])
 	level_label.text = "%s  ·  %d components  ·  %s" % [focus.kind_label(), focus.children.size(), _scale_text(focus)]
 	_update_menus()
+
+
+## The optional "Show Info" section: the description loads only when the section is open.
+func _update_info_section(shown: ExplorerNode) -> void:
+	info_toggle.visible = true
+	info_toggle.text = "▾ Hide Info" if settings.show_info else "▸ Show Info"
+	info_text.visible = settings.show_info
+	if not settings.show_info:
+		return
+	if shown.description != "":
+		info_text.text = shown.description
+	elif shown.data.has("info_error"):
+		info_text.text = "⚠ " + str(shown.data.info_error)
+	else:
+		info_text.text = "Loading description…"
+		_load_info(shown)
+
+
+func _load_info(node: ExplorerNode) -> void:
+	if node.data.get("describing", false):
+		return
+	node.data["describing"] = true
+	var res: Dictionary = await llm.describe(node)
+	node.data.erase("describing")
+	if res.ok:
+		node.description = res.text
+		node.data.erase("info_error")
+	else:
+		node.data["info_error"] = res.error
+	if focus and node == (selected if selected else focus):
+		_update_info_section(node)
+
+
+## A background review replaced the children of `node`; redraw it if it's on screen.
+func _on_refined(node: ExplorerNode) -> void:
+	if node != focus or busy:
+		return
+	var selected_name := selected.name if selected else ""
+	selected = null
+	hovered = null
+	_build_level()
+	for c in focus.children:
+		if c.name == selected_name:
+			selected = c
+			break
+	_refresh_highlight()
+	_update_ui()
+	if selected:
+		child_list.select(focus.children.find(selected))
+	_set_status("Layout of %s refined." % node.name)
 
 
 func _scale_text(n: ExplorerNode) -> String:

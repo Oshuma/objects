@@ -25,16 +25,15 @@ static func build_body(node: ExplorerNode, s: float) -> StaticBody3D:
 	var visual: Node3D = mi
 
 	if Shapes.handles(node):
-		var mesh := Shapes.build(node, s)
-		mat.cull_mode = BaseMaterial3D.CULL_DISABLED
-		col.shape = mesh.create_trimesh_shape()
-		rot = Basis.IDENTITY
-		if node.cutouts.is_empty():
-			mi.mesh = mesh
-		else:
-			visual = Shapes.build_cut(node, s, mat)
-			mi.free()
-			mi = null
+		# Transparent shells cull back faces so nested parts blend cleanly.
+		mat.cull_mode = BaseMaterial3D.CULL_BACK if node.opacity < 0.99 else BaseMaterial3D.CULL_DISABLED
+		var built := Shapes.build_part(node, s, mat)
+		visual = built.visual
+		col.shape = built.shape
+		col.position = built.get("shape_offset", Vector3.ZERO)
+		rot = Shapes.rotation_basis(node.rotation_deg)
+		mi.free()
+		mi = null
 	else:
 		match node.shape:
 			"box":
@@ -91,10 +90,10 @@ static func build_body(node: ExplorerNode, s: float) -> StaticBody3D:
 				col.shape = sh
 				rot = Basis.IDENTITY
 
-	if visual is MeshInstance3D:
+	if mi:
 		mi.material_override = mat
 	visual.basis = rot
-	col.basis = rot
+	col.transform = Transform3D(rot, rot * col.position)
 	body.add_child(visual)
 	body.add_child(col)
 	body.set_meta("node", node)
@@ -110,6 +109,17 @@ static func make_material(node: ExplorerNode) -> StandardMaterial3D:
 	if node.opacity < 0.99:
 		mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
 		mat.albedo_color.a = node.opacity
+		# Nearly opaque parts write depth so their own far walls can't blend over their near walls.
+		if node.opacity >= 0.75:
+			mat.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_ALWAYS
+		# Larger shells draw after the smaller parts nested inside them.
+		var volume := maxf(node.size.x * node.size.y * node.size.z, 1e-9)
+		mat.render_priority = clampi(int(log(volume) / log(10.0) * 4.0), -100, 100)
+	elif node.kind in Shapes.SPATIAL_KINDS and node.metallic < 0.3 and node.roughness < 0.45:
+		# Glossy plastics and paints get a clear lacquer layer.
+		mat.clearcoat_enabled = true
+		mat.clearcoat = 0.6
+		mat.clearcoat_roughness = node.roughness * 0.5
 	if node.emissive:
 		mat.emission_enabled = true
 		mat.emission = mat.albedo_color
@@ -146,8 +156,9 @@ static func add_label(body: StaticBody3D, text: String, height: float) -> Label3
 	l.pixel_size = 0.0007 * label_scale
 	l.font_size = 30
 	l.outline_size = 10
-	l.render_priority = 10
-	l.outline_render_priority = 9
+	# Above every part's priority (transparent parts go up to 100), so labels draw last.
+	l.render_priority = 127
+	l.outline_render_priority = 126
 	l.position = Vector3(0, height, 0)
 	body.add_child(l)
 	return l

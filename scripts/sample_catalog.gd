@@ -25,28 +25,39 @@ static func _part(name: String, kind: String, desc: String, shape: String, size:
 		"size_mm": {"x": size.x, "y": size.y, "z": size.z},
 		"position_mm": {"x": pos.x, "y": pos.y, "z": pos.z},
 		"color_hex": color, "metallic": metallic, "roughness": roughness, "opacity": opacity,
-		"profile": [], "corner_radius_mm": 0.0, "cutouts": [],
+		"rotation_deg": {"x": 0, "y": 0, "z": 0}, "profile": [], "profile_end": [], "path_mm": [],
+		"wire_diameter_mm": 0.0, "turns": 0.0, "revolve_deg": 360.0, "corner_radius_mm": 0.0,
+		"edge_radius_mm": 0.0, "features": [], "script": "",
 	}
 
 
-## Turns a part into a lathe or extrusion with the given [x, y] profile points.
+## Turns a part into a lathe or extrusion with the given [x, y] or [x, y, fillet] profile points.
 static func _profiled(d: Dictionary, shape: String, points: Array) -> Dictionary:
 	d["shape"] = shape
-	d["profile"] = points.map(func(pt): return {"x": pt[0], "y": pt[1]})
+	d["profile"] = points.map(func(pt): return {"x": pt[0], "y": pt[1], "r": pt[2] if pt.size() > 2 else 0.0})
 	return d
 
 
-static func _cut(d: Dictionary, shape: String, axis: String, size: Vector3, pos: Vector3) -> Dictionary:
-	d["cutouts"].append({"shape": shape, "axis": axis,
-		"size_mm": {"x": size.x, "y": size.y, "z": size.z}, "position_mm": {"x": pos.x, "y": pos.y, "z": pos.z}})
+static func _with(d: Dictionary, key: String, value) -> Dictionary:
+	d[key] = value
 	return d
 
 
-static func _hexagon(r: float) -> Array:
+## Adds a feature solid ("add" or "subtract") positioned relative to the part's centre.
+static func _feature(d: Dictionary, op: String, shape: String, axis: String, size: Vector3, pos: Vector3, edge_radius := 0.0) -> Dictionary:
+	var f := _part("", "part", "", shape, size, pos, axis, "")
+	f["op"] = op
+	f["edge_radius_mm"] = edge_radius
+	f.merge({"pattern": "none", "pattern_count": 1, "pattern_vector_mm": [0, 0, 0], "pattern_axis": "y", "pattern_angle_deg": 360}, true)
+	d["features"].append(f)
+	return d
+
+
+static func _hexagon(r: float, fillet := 0.0) -> Array:
 	var pts := []
 	for i in 6:
 		var a := TAU * i / 6.0
-		pts.append([r * cos(a), r * sin(a)])
+		pts.append([r * cos(a), r * sin(a), fillet])
 	return pts
 
 
@@ -66,19 +77,23 @@ static func _build() -> void:
 	_data["ink pen"] = _entry(
 		"A disposable capped ballpoint pen. A clear barrel holds a replaceable ink refill whose brass tip carries a tiny tungsten-carbide ball that rolls ink onto paper.",
 		[
-			_cut(_cut(_profiled(_part("Barrel", "part", "Clear hexagonal body that holds the refill and is gripped while writing. A small side hole equalises air pressure as ink is used.",
-				"extrusion", Vector3(118, 8, 6.93), Vector3(-1, 0, 0), "x", "#dbe7f0", 0.0, 0.1, 0.35), "extrusion", _hexagon(4.0)),
-				"cylinder", "x", Vector3(120, 3.6, 3.6), Vector3.ZERO),
-				"cylinder", "y", Vector3(1, 3, 1), Vector3(10, 2.5, 0)),
+			_feature(_feature(_with(_profiled(_part("Barrel", "part", "Clear hexagonal body that holds the refill and is gripped while writing. A small side hole equalises air pressure as ink is used.",
+				"extrusion", Vector3(118, 8, 6.93), Vector3(-1, 0, 0), "x", "#dbe7f0", 0.0, 0.1, 0.35), "extrusion", _hexagon(4.0, 0.6)), "edge_radius_mm", 0.5),
+				"subtract", "cylinder", "x", Vector3(120, 3.6, 3.6), Vector3.ZERO),
+				"subtract", "cylinder", "y", Vector3(1, 3, 1), Vector3(10, 2.5, 0)),
 			_profiled(_part("Ink refill", "assembly", "Replaceable cartridge: ink reservoir tube, ink column, follower plug and writing tip.",
 				"lathe", Vector3(125, 3.2, 3.2), Vector3(-7.5, 0, 0), "x", "#f2f2f2", 0.0, 0.3, 0.9), "lathe",
 				[[0, -62.5], [0.25, -62.5], [0.6, -61.8], [1.3, -51], [1.5, -48.5], [1.6, -48.5], [1.6, 62.5], [0, 62.5]]),
 			_profiled(_part("End plug", "part", "Push-fit plug that seals the back of the barrel and holds the refill in place.",
 				"lathe", Vector3(8, 6.5, 6.5), Vector3(61, 0, 0), "x", "#1f4fbf", 0.0, 0.4), "lathe",
 				[[0, -4], [1.7, -4], [1.8, -3], [3.0, -3], [3.25, -2.6], [3.25, 2.8], [2.6, 4], [0, 4]]),
-			_profiled(_part("Cap", "part", "Protective cap with an integrated pocket clip. Shown removed; its vent hole is a safety feature against choking.",
+			_feature(_feature(_feature(_feature(_profiled(_part("Cap", "part", "Protective cap with an integrated pocket clip. Shown removed; its vent hole is a safety feature against choking.",
 				"lathe", Vector3(52, 10, 10), Vector3(-30, 0, 18), "x", "#1f4fbf", 0.0, 0.35, 0.92), "lathe",
-				[[0, -26], [2.5, -26], [3.8, -25.4], [4.6, -23.5], [4.8, -20], [4.8, 24], [5.0, 25], [5.0, 26], [4.2, 26], [4.2, -23], [0, -23]]),
+				[[0, -26], [2.5, -26, 0.8], [4.6, -23.5, 1.5], [4.8, -20], [4.8, 24], [5.0, 25], [5.0, 26], [4.2, 26], [4.2, -23], [0, -23]]),
+				"add", "box", "x", Vector3(5, 1.8, 3), Vector3(-20.5, 5.1, 0), 0.4),
+				"add", "box", "x", Vector3(38, 0.9, 3), Vector3(-3, 6.2, 0), 0.3),
+				"add", "sphere", "x", Vector3(2.6, 1.8, 3), Vector3(15.5, 5.6, 0)),
+				"subtract", "cylinder", "x", Vector3(6, 1.4, 1.4), Vector3(-25, 0, 0)),
 		])
 
 	_data["ink pen > ink refill"] = _entry(

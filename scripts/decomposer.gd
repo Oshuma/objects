@@ -2,49 +2,217 @@ class_name Decomposer
 extends Node
 ## Expands a node into its children. Objects down to materials come from the LLM;
 ## substances, atoms, nuclei and nucleons are derived locally from physics.
+## New layouts are shown at once; the render review and child prefetching run in the background.
 
 const LLM_KINDS := ["object", "assembly", "part", "material"]
 const SPATIAL_KINDS := ["assembly", "part"]
 const QUARK_COLORS := ["#ff5a5a", "#5aff7a", "#5a8cff"]
 const COLOR_NAMES := ["red", "green", "blue"]
+const PREFETCH_KINDS := ["assembly"]
+const PREFETCH_WORKERS := 2
+
+signal progress(text: String)
+## A background review replaced `node`'s children.
+signal refined(node: ExplorerNode)
+## Background work changed; text is "" when idle.
+signal background_changed(text: String)
 
 var llm: LLMClient
+var cad: CadClient
+var snapshot: Snapshot
+
+var _expanding := {}  # ExplorerNode -> true while expand() runs
+var _reviewing := 0
+var _prefetch_queue: Array[ExplorerNode] = []
+var _prefetch_active := 0
+var _generation := 0
 
 
 ## Returns "" on success, otherwise an error message.
 func expand(node: ExplorerNode) -> String:
 	if node.expanded:
 		return ""
+	_expanding[node] = true
+	var err := await _expand(node)
+	_expanding.erase(node)
+	if err == "" and node.children.is_empty():
+		err = "No components found for %s." % node.name
+	if err == "":
+		node.expanded = true
+	return err
+
+
+## Drops queued prefetches, e.g. when a new object is searched.
+func cancel_background() -> void:
+	_generation += 1
+	_prefetch_queue.clear()
+	_update_background()
+
+
+func _expand(node: ExplorerNode) -> String:
 	if node.kind in LLM_KINDS:
-		var res: Dictionary = await llm.decompose(node)
+		var on_progress := func(thinking: bool, components: int, seconds: float):
+			if thinking:
+				progress.emit("Breaking down %s… thinking (%ds)" % [node.name, int(seconds)])
+			else:
+				progress.emit("Breaking down %s… %d component%s so far (%ds)" % [node.name, components, "" if components == 1 else "s", int(seconds)])
+		var res: Dictionary = await llm.decompose(node, on_progress)
 		if not res.ok:
 			return res.error
-		_apply_llm(node, res.data)
-	else:
-		match node.kind:
-			"substance":
-				var err := _expand_substance(node)
-				if err != "":
-					return err
-			"atom":
-				_expand_atom(node)
-			"nucleus":
-				_expand_nucleus(node)
-			"proton", "neutron":
-				_expand_nucleon(node)
-			_:
-				return "%s has no known substructure." % node.name
-	if node.children.is_empty():
-		return "No components found for %s." % node.name
-	node.expanded = true
+		await _apply_checked(node, res.data, res.source)
+		return ""
+	match node.kind:
+		"substance":
+			return _expand_substance(node)
+		"atom":
+			_expand_atom(node)
+		"nucleus":
+			_expand_nucleus(node)
+		"proton", "neutron":
+			_expand_nucleon(node)
+		_:
+			return "%s has no known substructure." % node.name
 	return ""
 
 
-func _apply_llm(node: ExplorerNode, data: Dictionary) -> void:
+## Applies a decomposition and, for results not yet reviewed, starts a background review of renders.
+func _apply_checked(node: ExplorerNode, data: Dictionary, source: String) -> void:
+	var mode := llm.mode_for(node)
+	_apply_llm(node, data, mode)
+	await _prepare_meshes(node, mode)
+	var spatial := node.children.any(func(c): return c.kind in SPATIAL_KINDS)
+	var unreviewed: bool = source != "sample" and data.get("reviewed", true) == false
+	if unreviewed and spatial and llm.settings.review_layout and DisplayServer.get_name() != "headless":
+		_review(node, data, mode)
+	else:
+		_prefetch_children(node)
+
+
+func _review(node: ExplorerNode, data: Dictionary, mode: String) -> void:
+	var gen := _generation
+	_reviewing += 1
+	_update_background()
+	var issues := Validate.check(node, _parent_size(node, data))
+	_log("%d layout issue(s) found, reviewing in the background" % issues.size())
+	var images: Array = await snapshot.capture(node)
+	var rev: Dictionary = await llm.review(node, data, images, issues)
+	if rev.ok:
+		var merged := _merge_review(data, rev.data)
+		llm.save_cache(node, merged)
+		# Leave the layout alone once the user has gone deeper into it.
+		var busy_below := node.children.any(func(c): return c.expanded or _expanding.has(c))
+		if not busy_below:
+			node.children.clear()
+			_apply_llm(node, merged, mode)
+			await _prepare_meshes(node, mode, false)
+			_log("review applied (%d changed, %d removed), %d issue(s) remain" % [
+				(rev.data.get("children", []) as Array).size(), (rev.data.get("removed", []) as Array).size(),
+				Validate.check(node, _parent_size(node, merged)).size()])
+			refined.emit(node)
+		else:
+			_log("review saved for next time; the level is already being explored")
+	else:
+		_log("review failed, keeping the first result: " + str(rev.error))
+	_reviewing -= 1
+	_update_background()
+	if gen == _generation:
+		_prefetch_children(node)
+
+
+## Applies a review's corrections: changed or added children by name, removals, and the overall size.
+static func _merge_review(data: Dictionary, rev: Dictionary) -> Dictionary:
+	var out := data.duplicate(true)
+	var removed := PackedStringArray()
+	for n in rev.get("removed", []):
+		removed.append(str(n).strip_edges().to_lower())
+	var kids: Array = []
+	for c in out.get("children", []):
+		if c is Dictionary and not str(c.get("name", "")).strip_edges().to_lower() in removed:
+			kids.append(c)
+	for c in rev.get("children", []):
+		if not c is Dictionary:
+			continue
+		var key := str(c.get("name", "")).strip_edges().to_lower()
+		var replaced := false
+		for i in kids.size():
+			if str(kids[i].get("name", "")).strip_edges().to_lower() == key:
+				kids[i] = c
+				replaced = true
+				break
+		if not replaced:
+			kids.append(c)
+	out["children"] = kids
+	if Shapes.vec(rev.get("size_mm", {})).length() > 0.0:
+		out["size_mm"] = rev.size_mm
+	out["reviewed"] = true
+	return out
+
+
+## Fetches decompositions of the likeliest next clicks so they open from the cache.
+func _prefetch_children(node: ExplorerNode) -> void:
+	if not llm.settings.prefetch:
+		return
+	for c in node.children:
+		if c.kind in PREFETCH_KINDS and not c.expanded and not _prefetch_queue.has(c):
+			_prefetch_queue.append(c)
+	while _prefetch_active < PREFETCH_WORKERS and not _prefetch_queue.is_empty():
+		_prefetch_worker()
+
+
+func _prefetch_worker() -> void:
+	_prefetch_active += 1
+	while not _prefetch_queue.is_empty():
+		var c: ExplorerNode = _prefetch_queue.pop_front()
+		if c.expanded or _expanding.has(c) or llm.has_result(c):
+			continue
+		_update_background()
+		var res: Dictionary = await llm.decompose(c)
+		_log("prefetched %s: %s" % [c.kind, "ok" if res.ok else str(res.get("error", "failed"))])
+	_prefetch_active -= 1
+	_update_background()
+
+
+func _update_background() -> void:
+	var parts := PackedStringArray()
+	if _reviewing > 0:
+		parts.append("Refining layout…")
+	var pending := _prefetch_queue.size() + _prefetch_active
+	if _prefetch_active > 0 and pending > 0:
+		parts.append("Preloading %d sub-assembl%s…" % [pending, "y" if pending == 1 else "ies"])
+	background_changed.emit("  ·  ".join(parts))
+
+
+## Fetches CadQuery meshes for parts described by CAD scripts.
+func _prepare_meshes(node: ExplorerNode, mode: String, report := true) -> void:
+	if mode != "cad":
+		return
+	for c in node.children:
+		if c.geo_script == "" or not c.cad_tris.is_empty():
+			continue
+		if report:
+			progress.emit("Building %s in CadQuery…" % c.name)
+		var res: Dictionary = await cad.fetch(c.geo_script)
+		if res.ok:
+			c.cad_tris = res.tris
+			c.data.erase("cad_error")
+		else:
+			c.data["cad_error"] = res.error
+			_log("CAD build failed for a part: " + str(res.error).left(200))
+
+
+func _parent_size(node: ExplorerNode, data: Dictionary) -> Vector3:
+	return Shapes.vec(data.get("size_mm", {})) if node.kind == "object" else node.size
+
+
+func _log(message: String) -> void:
+	print("[%s] [Layout] %s" % [Time.get_datetime_string_from_system(), message])
+
+
+func _apply_llm(node: ExplorerNode, data: Dictionary, mode: String) -> void:
 	if node.description == "":
 		node.description = str(data.get("summary", ""))
 	if node.kind == "object":
-		var s := _vec(data.get("size_mm", {}))
+		var s := Shapes.vec(data.get("size_mm", {}))
 		if s.length() > 0.0:
 			node.size = s
 	var spatial: Array[ExplorerNode] = []
@@ -70,23 +238,28 @@ func _apply_llm(node: ExplorerNode, data: Dictionary) -> void:
 		child.roughness = clampf(float(c.get("roughness", 0.5)), 0.03, 1.0)
 		child.opacity = clampf(float(c.get("opacity", 1.0)), 0.15, 1.0)
 		if child.kind in SPATIAL_KINDS:
-			child.size = _vec(c.get("size_mm", {})).abs()
-			if child.size.length() < 0.001:
-				child.size = Vector3.ONE * 10.0
-			child.size = child.size.max(Vector3.ONE * child.size[child.size.max_axis_index()] * 0.02)
-			child.position = _vec(c.get("position_mm", {}))
-			for pt in c.get("profile", []):
-				if pt is Dictionary:
-					child.profile.append(Vector2(float(pt.get("x", 0.0)), float(pt.get("y", 0.0))))
-			child.corner_radius = maxf(0.0, float(c.get("corner_radius_mm", 0.0)))
-			for cut in c.get("cutouts", []).slice(0, 4):
-				if cut is Dictionary:
-					child.cutouts.append({
-						"shape": "cylinder" if cut.get("shape") == "cylinder" else "box",
-						"axis": str(cut.get("axis", "y")),
-						"size": _vec(cut.get("size_mm", {})).abs(),
-						"position": _vec(cut.get("position_mm", {})),
-					})
+			var solid := Shapes.parse_solid(c)
+			child.shape = solid.shape
+			child.axis = solid.axis
+			child.size = solid.size
+			child.position = solid.position
+			child.rotation_deg = solid.rotation
+			child.geometry = solid
+			var features: Array = (c.features as Array).duplicate() if c.get("features") is Array else []
+			# Older cached results describe holes as "cutouts".
+			if c.get("cutouts") is Array:
+				for cut in c.cutouts:
+					if cut is Dictionary:
+						var f: Dictionary = cut.duplicate()
+						f["op"] = "subtract"
+						features.append(f)
+			for f in features.slice(0, Shapes.MAX_FEATURES):
+				if f is Dictionary:
+					child.features.append(Shapes.parse_feature(f))
+			child.geo_script = str(c.get("script", "")).strip_edges()
+			if child.geo_script != "":
+				child.data["script_lang"] = mode
+			child.data["source"] = c
 			spatial.append(child)
 		else:
 			child.shape = "box" if child.kind == "material" else "sphere"
@@ -95,12 +268,6 @@ func _apply_llm(node: ExplorerNode, data: Dictionary) -> void:
 	_spread_if_stacked(spatial)
 	_layout_loose(loose, spatial)
 	node.data["unit_m"] = 0.001 if not spatial.is_empty() else -1.0
-
-
-func _vec(d) -> Vector3:
-	if not d is Dictionary:
-		return Vector3.ZERO
-	return Vector3(float(d.get("x", 0.0)), float(d.get("y", 0.0)), float(d.get("z", 0.0)))
 
 
 ## If the LLM put every part at the same spot, line them up instead.
@@ -177,8 +344,7 @@ func _expand_substance(node: ExplorerNode) -> String:
 		note = "Large formula: showing a reduced, representative fragment."
 	else:
 		note = "Schematic structure: bonds are approximated, not exact geometry."
-	if not node.description.contains(note):
-		node.description = (node.description + "\n\n" + note).strip_edges()
+	node.data["note"] = note
 	return ""
 
 
@@ -275,4 +441,4 @@ func _expand_nucleon(node: ExplorerNode) -> void:
 		node.add_child_node(q)
 	node.data["gluons"] = true
 	node.data["unit_m"] = 0.6e-15
-	node.description += "\n\nShown: the three valence quarks and the gluon flux tubes binding them. Real nucleons also seethe with short-lived virtual quark–antiquark pairs (\"sea quarks\")."
+	node.data["note"] = "Shown: the three valence quarks and the gluon flux tubes binding them. Real nucleons also seethe with short-lived virtual quark–antiquark pairs (\"sea quarks\")."
