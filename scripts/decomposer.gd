@@ -8,6 +8,8 @@ const LLM_KINDS := ["object", "assembly", "part", "material"]
 const SPATIAL_KINDS := ["assembly", "part"]
 const QUARK_COLORS := ["#ff5a5a", "#5aff7a", "#5a8cff"]
 const COLOR_NAMES := ["red", "green", "blue"]
+const R0_FM := 1.2  # nuclear radius constant: R = r0·A^⅓
+const NUCLEON_RADIUS_FM := 0.84  # proton charge radius
 const PREFETCH_KINDS := ["assembly"]
 const PREFETCH_WORKERS := 2
 
@@ -399,27 +401,59 @@ func _expand_nucleus(node: ExplorerNode) -> void:
 		var t := is_proton[i]
 		is_proton[i] = is_proton[j]
 		is_proton[j] = t
-	var big_r := 0.55 * pow(a, 1.0 / 3.0)
-	var golden := PI * (3.0 - sqrt(5.0))
+	var points := _pack_nucleons(a, rng)
 	for i in a:
-		var r := big_r * pow((i + 0.5) / a, 1.0 / 3.0)
-		var yy := 1.0 - 2.0 * (i + 0.5) / a
-		var ring := sqrt(maxf(0.0, 1.0 - yy * yy))
-		var dir := Vector3(cos(golden * i * 7.0) * ring, yy, sin(golden * i * 7.0) * ring)
 		var n := ExplorerNode.new()
 		n.kind = "proton" if is_proton[i] else "neutron"
 		n.name = "Proton" if is_proton[i] else "Neutron"
 		n.label = "p⁺" if is_proton[i] else "n⁰"
-		n.position = dir * r if a > 1 else Vector3.ZERO
-		n.size = Vector3.ONE * 0.95
+		n.position = points[i]
+		n.size = Vector3.ONE * NUCLEON_RADIUS_FM * 2.0
 		n.color = Color(0.92, 0.28, 0.24) if is_proton[i] else Color(0.55, 0.65, 0.8)
 		n.roughness = 0.45
 		if is_proton[i]:
 			n.description = "Baryon made of two up quarks and one down quark held together by gluons. Charge +1 e, mass 938.27 MeV/c², radius ≈ 0.84 fm. Only ~1% of its mass comes from the quarks' rest mass; the rest is gluon field energy."
 		else:
-			n.description = "Baryon made of one up quark and two down quarks held together by gluons. Charge 0, mass 939.57 MeV/c². A free neutron decays in about 15 minutes; inside a stable nucleus it lasts indefinitely."
+			n.description = "Baryon made of one up quark and two down quarks held together by gluons. Charge 0, mass 939.57 MeV/c², about the size of a proton. A free neutron decays in about 15 minutes; inside a stable nucleus it lasts indefinitely."
 		node.add_child_node(n)
-	node.data["unit_m"] = 1.7e-15
+	node.data["note"] = "Liquid-drop picture: nucleons fill a sphere of radius ≈ 1.2·A^⅓ = %.1f fm at a nearly constant density (≈ 0.16 nucleons per fm³ in the interior), protons and neutrons mixed throughout. They have no fixed positions; this is one snapshot of a quantum liquid." % (R0_FM * pow(a, 1.0 / 3.0))
+	node.data["unit_m"] = 1e-15
+
+
+## Nucleon centres (fm) spread through a sphere of radius R = r0·A^⅓ without overlapping,
+## by relaxing random points.
+static func _pack_nucleons(a: int, rng: RandomNumberGenerator) -> Array[Vector3]:
+	var points: Array[Vector3] = []
+	if a == 1:
+		points.append(Vector3.ZERO)
+		return points
+	var limit := R0_FM * pow(a, 1.0 / 3.0) - NUCLEON_RADIUS_FM * 0.5
+	var min_d := NUCLEON_RADIUS_FM * 2.0
+	for i in a:
+		var p := Vector3.ONE
+		while p.length_squared() > 1.0:
+			p = Vector3(rng.randf_range(-1, 1), rng.randf_range(-1, 1), rng.randf_range(-1, 1))
+		points.append(p * limit)
+	for iteration in 120:
+		var moved := false
+		for i in a:
+			for j in range(i + 1, a):
+				var d := points[j] - points[i]
+				var l2 := d.length_squared()
+				if l2 >= min_d * min_d:
+					continue
+				var l := sqrt(l2)
+				var dir := d / l if l > 1e-6 else Vector3(rng.randf_range(-1, 1), rng.randf_range(-1, 1), rng.randf_range(-1, 1)).normalized()
+				var push := dir * (min_d - l) * 0.5
+				points[i] -= push
+				points[j] += push
+				moved = true
+		for i in a:
+			if points[i].length() > limit:
+				points[i] = points[i].normalized() * limit
+		if not moved:
+			break
+	return points
 
 
 func _expand_nucleon(node: ExplorerNode) -> void:
