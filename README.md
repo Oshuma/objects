@@ -16,8 +16,10 @@ Search for an object, then double-click any component to break it down.
 | **Exploded view** pulls an assembly apart so you can see what's inside. | **Assemblies and parts** are modelled at real dimensions, down to the 1 mm ball in a ballpoint tip. |
 | ![The cap's materials, side by side](docs/screenshots/05-materials.png) | ![Copper as a crystal lattice](docs/screenshots/06-crystal.png) |
 | **Materials** appear as samples sized by their share of the mass. | **Substances** become molecules or, for metals, a small crystal lattice. |
-| ![A copper atom with its electron shells](docs/screenshots/07-atom.png) | ![The three quarks in a proton](docs/screenshots/08-quarks.png) |
-| **Atoms** show the nucleus and electron shells, with real scales in the status bar. | **Protons and neutrons** split into their valence quarks and gluon flux tubes: the bottom of the Standard Model. |
+| ![A copper atom with its electron shells](docs/screenshots/07-atom.png) | ![A copper-63 nucleus: 29 protons and 34 neutrons](docs/screenshots/08-nucleus.png) |
+| **Atoms** show the nucleus and electron shells, with real scales in the status bar. | **Nuclei** follow the liquid-drop model: protons and neutrons mixed throughout a sphere of radius 1.2·A^⅓ fm. |
+| ![The three quarks in a proton](docs/screenshots/09-quarks.png) | |
+| **Protons and neutrons** split into their valence quarks and gluon flux tubes: the bottom of the Standard Model. | |
 
 The breadcrumb bar shows where you are, for example *ink pen › Ink refill › Writing tip › Socket › Free-cutting brass › Copper › Copper atom*. Click any step to jump back to it.
 
